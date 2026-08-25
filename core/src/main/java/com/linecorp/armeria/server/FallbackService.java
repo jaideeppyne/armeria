@@ -15,9 +15,13 @@
  */
 package com.linecorp.armeria.server;
 
+import java.util.EnumSet;
+import java.util.stream.Collectors;
+
 import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.ExchangeType;
 import com.linecorp.armeria.common.HttpHeaderNames;
+import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.HttpStatus;
@@ -45,7 +49,47 @@ final class FallbackService implements HttpService {
         if (cause == null || cause.httpStatus() == HttpStatus.NOT_FOUND) {
             return handleNotFound(ctx, routingCtx);
         }
-        return newFallbackResponse(ctx, cause.httpStatus());
+        final HttpStatus status = cause.httpStatus();
+        if (status == HttpStatus.METHOD_NOT_ALLOWED) {
+            // RFC 9110, 15.5.6 requires an origin server to generate an 'Allow' header field in a
+            // '405 Method Not Allowed' response, containing the methods currently supported by the
+            // target resource.
+            // https://datatracker.ietf.org/doc/html/rfc9110#name-405-method-not-allowed
+            maybeAddAllowHeader(ctx, routingCtx);
+        }
+        return newFallbackResponse(ctx, status);
+    }
+
+    /**
+     * Adds an {@code Allow} response header listing the {@link HttpMethod}s supported by the target path,
+     * as required for a {@code 405 Method Not Allowed} response by
+     * <a href="https://datatracker.ietf.org/doc/html/rfc9110#name-405-method-not-allowed">RFC 9110</a>.
+     * The supported methods are discovered by probing the {@link Router} of the {@link VirtualHost} with
+     * each known {@link HttpMethod} for the requested path.
+     */
+    private static void maybeAddAllowHeader(ServiceRequestContext ctx, RoutingContext routingCtx) {
+        final VirtualHost virtualHost = routingCtx.virtualHost();
+        final HttpMethod requestMethod = routingCtx.method();
+        final EnumSet<HttpMethod> allowedMethods = EnumSet.noneOf(HttpMethod.class);
+        for (HttpMethod method : HttpMethod.knownMethods()) {
+            // The request method returned 405, so it is definitely not allowed. Skip it.
+            if (method == requestMethod) {
+                continue;
+            }
+            // Probe the router with the same request but a different method. The probing context suppresses
+            // any mutation of the original routing context, so this lookup has no side effects.
+            final RoutingContext probingCtx = new MethodProbingRoutingContext(routingCtx.withMethod(method));
+            if (virtualHost.findServiceConfig(probingCtx, false).isPresent()) {
+                allowedMethods.add(method);
+            }
+        }
+        if (allowedMethods.isEmpty()) {
+            return;
+        }
+        // EnumSet iterates in the natural order of HttpMethod, so the header value is deterministic.
+        ctx.addAdditionalResponseHeader(
+                HttpHeaderNames.ALLOW,
+                allowedMethods.stream().map(HttpMethod::name).collect(Collectors.joining(", ")));
     }
 
     @Override
@@ -103,5 +147,33 @@ final class FallbackService implements HttpService {
         return HttpResponse.of(ResponseHeaders.builder(status)
                                               .endOfStream(true)
                                               .build());
+    }
+
+    /**
+     * A {@link RoutingContext} that suppresses any mutation of its delegate so that probing which methods
+     * a path supports is free of side effects. It is expected to wrap a context whose {@link HttpMethod}
+     * has already been overridden via {@link RoutingContext#withMethod(HttpMethod)}.
+     */
+    private static final class MethodProbingRoutingContext extends RoutingContextWrapper {
+
+        MethodProbingRoutingContext(RoutingContext delegate) {
+            super(delegate);
+        }
+
+        @Override
+        public void deferStatusException(HttpStatusException cause) {
+            // No-op: probing must not overwrite the deferred status of the original routing context.
+        }
+
+        @Override
+        public boolean hasResult() {
+            // Pretend a result is already set so that a probing lookup does not set one on the delegate.
+            return true;
+        }
+
+        @Override
+        public void setResult(Routed<ServiceConfig> result) {
+            // No-op: probing must not set a result on the original routing context.
+        }
     }
 }
